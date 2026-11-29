@@ -364,14 +364,23 @@ def convert_inline(line: str, page: PageInfo, by_path_no_ext: Dict[str, PageInfo
 
     def protect(match: re.Match) -> str:
         token = match[0]
+        style = ""
         if match["verbatim"]:
             token = markdown_code(match["literal"])
         elif match["wiki"]:
             token = convert_link(token, page, by_path_no_ext)
         elif match["image"]:
             token = convert_image(token, page)
+        elif match["email"]:
+            # Leave leading Zim delimiters visible to the prose formatter.
+            # Separators inside the address remain protected.
+            local_part = token.partition("@")[0]
+            opening = re.match(r"(?:__|//)+(?=.)", local_part)
+            if opening:
+                style = opening[0]
+                token = token[len(style):]
         protected.append(token)
-        return f"{prefix}{len(protected) - 1}\ue001"
+        return f"{style}{prefix}{len(protected) - 1}\ue001"
 
     prose = _INLINE.sub(protect, line)
     prose = convert_inline_markup(convert_tags(prose))
