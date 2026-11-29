@@ -5,7 +5,8 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
+from urllib.parse import quote, unquote
 
 ZIM_CONTENT_TYPE = "text/x-zim-wiki"
 
@@ -176,13 +177,67 @@ def convert_inline_markup(text: str) -> str:
     # Underline: __text__ -> <u>text</u>
     text = re.sub(r"__([^_\n]+)__", r"<u>\1</u>", text)
 
-    # Verbatim: ''text'' -> `text`
-    text = re.sub(r"''([^'\n]+)''", r"`\1`", text)
-
     # Italic: //text// -> *text* (avoid URLs like http://)
     text = re.sub(r"(?<!:)//(?!\s)(.+?)(?<!\s)//", r"*\1*", text)
 
     return text
+
+
+# Protect complete inline constructs before applying substitutions to prose.
+_WIKI_BODY = r"(?:(?!\[\[|\]\](?!\])).)+?"
+_INLINE = re.compile(
+    r"(?P<verbatim>''(?P<literal>.+?)'')"
+    r"|(?P<code>(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`))"
+    r"|(?P<embed>!\[\[" + _WIKI_BODY + r"\]\](?!\]))"
+    r"|(?P<wiki>\[\[" + _WIKI_BODY + r"\]\](?!\]))"
+    r"|(?P<image>\{\{[^}]+\}\})"
+    r"|(?P<markdown>!?\[(?:\\.|\[[^\[\]]*\]|[^\[\]\\])*\]"
+    r"\((?:\\.|\([^()]*\)|[^()\\])*\))"
+    r"|(?P<url>\b(?:[a-z][a-z0-9+.\-]*://|mailto:)\S+)"
+    r"|(?P<email>[\w.!#$%&'*+/=?^_`{|}~\-]+@[\w.-]+\.[^\W\d_]+)",
+    re.IGNORECASE,
+)
+_ZIM_TAG = re.compile(r"(?<![\w@\\])@(\w+)")
+
+
+def convert_tags(text: str) -> str:
+    return _ZIM_TAG.sub(lambda m: m[0] if m[1].isdigit() else f"#{m[1]}", text)
+
+
+def markdown_code(text: str) -> str:
+    fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+    if text.strip(" ") and (
+        text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.endswith(" "))
+    ):
+        text = " " + text + " "
+    return fence + text + fence
+
+
+def markdown_label(text: str) -> str:
+    return re.sub(r"([\\\[\]`*_])", r"\\\1", text)
+
+
+def attachment_reference(target: str, page: PageInfo) -> str:
+    """Prefer a literal filename, then try a pre-encoded page-relative path."""
+    if not target.startswith("./") or "%" not in target:
+        return target
+    original = target[2:].lstrip("/")
+    try:
+        decoded = unquote(original, errors="strict")
+        parts = decoded.split("/")
+        if decoded == original or len(parts) != len(original.split("/")) or any(
+            part in ("", ".", "..") or "\x00" in part or "\\" in part for part in parts
+        ):
+            return target
+        root = (page.src_path.parent / page.rel_no_ext.name).resolve()
+        literal_path = (root / original).resolve()
+        decoded_path = (root / decoded).resolve()
+        if (literal_path.is_relative_to(root) and decoded_path.is_relative_to(root)
+                and not literal_path.is_file() and decoded_path.is_file()):
+            return "./" + decoded
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return target
 
 
 def parse_image_target(raw_target: str) -> Tuple[str, Optional[str]]:
@@ -210,19 +265,15 @@ def rewrite_rel_to_page_attachment(target: str, page_stem: str) -> str:
     return target
 
 
-def convert_images(line: str, page_stem: str) -> str:
-    # Zim images: {{...}}
-    def repl(m: re.Match) -> str:
-        inner = m.group(1)
-        target, width = parse_image_target(inner)
-        target = rewrite_rel_to_page_attachment(target, page_stem)
-
-        # Obsidian supports embeds: ![[path|width]]
-        if width:
-            return f"![[{target}|{width}]]"
-        return f"![[{target}]]"
-
-    return re.sub(r"\{\{([^}]+)\}\}", repl, line)
+def convert_image(token: str, page: PageInfo) -> str:
+    target, width = parse_image_target(token[2:-2])
+    if not is_external_link_target(target):
+        target = attachment_reference(target.replace("\\", "/"), page)
+        target = rewrite_rel_to_page_attachment(target, page.rel_no_ext.name)
+        if re.search(r"[\[\]#|^]", target) or "%%" in target:
+            label = markdown_label(os.path.basename(target))
+            return f"![{label}{'|' + width if width else ''}]({quote(target, safe='/')})"
+    return f"![[{target}{'|' + width if width else ''}]]"
 
 
 def is_external_link_target(t: str) -> bool:
@@ -230,12 +281,12 @@ def is_external_link_target(t: str) -> bool:
     return tl.startswith("http://") or tl.startswith("https://") or tl.startswith("file://")
 
 
-def convert_links(
-    line: str,
+def convert_link(
+    token: str,
     page: PageInfo,
     by_path_no_ext: Dict[str, PageInfo],
 ) -> str:
-    """Convert Zim [[...]] links to Obsidian wikilinks or Markdown links."""
+    """Convert one Zim link to an Obsidian wikilink or Markdown link."""
 
     current_dir = page.rel_no_ext.parent.as_posix()
 
@@ -273,48 +324,109 @@ def convert_links(
         # Fallback: Obsidian may still resolve by filename
         return t
 
-    def repl(m: re.Match) -> str:
-        raw_target = m.group(1).strip()
-        label = m.group(2)
+    raw_target, _, label = token[2:-2].partition("|")
+    raw_target = raw_target.strip()
+    if not raw_target:
+        return token
 
-        # External: [[https://x|label]]
-        if is_external_link_target(raw_target):
-            if label:
-                return f"[{label}]({raw_target})"
-            return raw_target
+    if is_external_link_target(raw_target):
+        return f"[{markdown_label(label)}]({raw_target})" if label else raw_target
 
-        # File-ish links: keep as markdown
-        if "/" in raw_target or raw_target.startswith("./") or raw_target.startswith("~/"):
-            target = rewrite_rel_to_page_attachment(raw_target, page.rel_no_ext.name)
-            shown = label if label else os.path.basename(target)
-            return f"[{shown}]({target})"
+    if raw_target.startswith((":", "+")):
+        resolved = resolve_internal(raw_target.replace("\\", "/"))
+        return f"[[{resolved}|{label}]]" if label else f"[[{resolved}]]"
 
-        resolved = resolve_internal(raw_target)
-        if label:
-            return f"[[{resolved}|{label}]]"
-        return f"[[{resolved}]]"
-    # Do not touch Obsidian embeds: ![[...]]
-    return re.sub(r"(?<!!)\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", repl, line)
+    if "\\" in raw_target:
+        normalized = raw_target.replace("\\", "/")
+        explicit_path = normalized.startswith(("./", "../", "~/", "/"))
+        if not explicit_path and normalized in by_path_no_ext:
+            return f"[[{normalized}|{label}]]" if label else f"[[{normalized}]]"
+        if explicit_path or Path(normalized).suffix:
+            raw_target = normalized
+
+    if "/" in raw_target:
+        target = rewrite_rel_to_page_attachment(
+            attachment_reference(raw_target, page), page.rel_no_ext.name
+        )
+        shown = markdown_label(label or os.path.basename(target))
+        return f"[{shown}]({quote(target, safe='/')})"
+
+    resolved = resolve_internal(raw_target)
+    return f"[[{resolved}|{label}]]" if label else f"[[{resolved}]]"
 
 
-def convert_codeblocks(lines: List[str]) -> List[str]:
-    """Convert Zim code fences (''') to Markdown triple backticks."""
+def convert_inline(line: str, page: PageInfo, by_path_no_ext: Dict[str, PageInfo]) -> str:
+    # Keep links intact even when surrounded by prose formatting.
+    prefix = "\ue000"
+    while prefix in line:
+        prefix += "\ue000"
+    protected: List[str] = []
 
-    out: List[str] = []
-    in_block = False
+    def protect(match: re.Match) -> str:
+        token = match[0]
+        style = ""
+        if match["verbatim"]:
+            token = markdown_code(match["literal"])
+        elif match["wiki"]:
+            token = convert_link(token, page, by_path_no_ext)
+        elif match["image"]:
+            token = convert_image(token, page)
+        elif match["email"]:
+            # Leave leading Zim delimiters visible to the prose formatter.
+            # Separators inside the address remain protected.
+            local_part = token.partition("@")[0]
+            opening = re.match(r"(?:__|//)+(?=.)", local_part)
+            if opening:
+                style = opening[0]
+                token = token[len(style):]
+        protected.append(token)
+        return f"{style}{prefix}{len(protected) - 1}\ue001"
 
-    for line in lines:
-        if line.strip() == "'''":
-            out.append("```")
-            in_block = not in_block
+    prose = _INLINE.sub(protect, line)
+    prose = convert_inline_markup(convert_tags(prose))
+    return re.sub(re.escape(prefix) + r"(\d+)\ue001", lambda m: protected[int(m[1])], prose)
+
+
+def convert_codeblocks(lines: List[str]) -> Iterator[Tuple[str, bool]]:
+    """Yield Markdown lines with a flag marking protected code and fences."""
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.strip()
+        if stripped == "'" * 3:
+            end = index + 1
+            while end < len(lines) and lines[end].strip() != "'" * 3:
+                end += 1
+            content = lines[index + 1:end]
+            # Use a longer fence if the literal block contains backticks.
+            longest = max(
+                (len(run) for part in content for run in re.findall(r"`{3,}", part)),
+                default=2,
+            )
+            fence = "`" * (longest + 1)
+            yield fence, True
+            for part in content:
+                yield part, True
+            yield fence, True
+            index = end + 1
             continue
-        out.append(line)
 
-    # If unbalanced, close it.
-    if in_block:
-        out.append("```")
+        markdown_fence = re.match(r"^([`]{3,}|[~]{3,})", stripped)
+        if markdown_fence:
+            opener = markdown_fence[1]
+            closing = re.compile(re.escape(opener[0]) + r"{" + str(len(opener)) + r",}")
+            yield line, True
+            index += 1
+            while index < len(lines):
+                part = lines[index]
+                yield part, True
+                index += 1
+                if closing.fullmatch(part.strip()):
+                    break
+            continue
 
-    return out
+        yield line, False
+        index += 1
 
 
 def convert_hr(line: str) -> str:
@@ -324,28 +436,17 @@ def convert_hr(line: str) -> str:
 
 
 def convert_page_body(body: str, page: PageInfo, by_path_no_ext: Dict[str, PageInfo]) -> str:
-    lines = body.splitlines()
-
-    # Convert code blocks early to avoid aggressive inline rewrites in fences
-    lines = convert_codeblocks(lines)
-
     out: List[str] = []
-    for raw_line in lines:
-        line = raw_line
-
-        h = zim_heading_to_md(line)
-        if h is not None:
-            out.append(h)
-            continue
-
-        line = convert_hr(line)
-        line = convert_images(line, page.rel_no_ext.name)
-        line = convert_links(line, page, by_path_no_ext)
-        line = convert_lists(line)
-        line = convert_inline_markup(line)
-
-        out.append(line)
-
+    for line, is_code in convert_codeblocks(body.splitlines()):
+        if is_code:
+            out.append(line)
+        else:
+            heading = zim_heading_to_md(line)
+            if heading is not None:
+                line = heading
+            else:
+                line = convert_lists(convert_hr(line))
+            out.append(convert_inline(line, page, by_path_no_ext))
     return "\n".join(out).rstrip() + "\n"
 
 
