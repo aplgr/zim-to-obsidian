@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on *Keep a Changelog* and the project follows a pragmatic form of semantic versioning.
 
 
+## [Unreleased]
+
+### Fixed
+- Derive the package metadata and CLI version from the same source so `zim2obsidian --version` reports the installed version.
+
 ## [0.1.1]
 
 ### Fixed

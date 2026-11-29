@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zim-to-obsidian"
-version = "0.1.1"
+dynamic = ["version"]
 description = "Convert Zim notebook sources to Obsidian Markdown"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -25,6 +25,9 @@ zim2obsidian = "zim_to_obsidian.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {attr = "zim_to_obsidian.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
