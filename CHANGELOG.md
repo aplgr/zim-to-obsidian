@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on *Keep a Changelog* and the project follows a pragmatic form of semantic versioning.
 
 
+## [0.1.1]
+
+### Fixed
+- Convert Windows-style relative attachment and image paths without changing the copied filenames.
+- Preserve attachment links with spaces, brackets, and other special characters, including correctly escaped Markdown labels.
+- Keep Zim verbatim and fenced code content literal.
+
+### Added
+- Convert Zim tags in prose and headings while preserving links, email addresses, URLs, and code.
+- Regression tests for inline conversion and a CLI test that verifies links against copied attachments.
 
 ## [0.1.0] - 2026-01-17
 

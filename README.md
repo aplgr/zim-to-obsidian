@@ -100,7 +100,9 @@ This usually includes images and other files stored in subfolders underneath a p
 - Bullet lists: `* item` → `- item`
 - Checkboxes: `[ ]`, `[*]`, `[x]`, `[>]`, `[<]` → Markdown tasks (+ comment for non-standard states)
 - Images: `{{./image.png?width=320}}` → `![[./PageName/image.png|320]]`
-- Links: `[[Page]]`, `[[:Root]]`, `[[+Subpage]]`, `[[Page|Alias]]` → Obsidian wikilinks (best-effort resolution)
+- Page links: `[[Page]]`, `[[:Root]]`, `[[+Subpage]]`, `[[Page|Alias]]` → Obsidian wikilinks (best-effort resolution)
+- Attachment links accept both `[[./report.pdf]]` and `[[.\report.pdf]]`. Markdown link destinations encode special characters without renaming the files, and labels stay readable. Relative image paths also accept backslashes and retain their width setting.
+- Tags: `@work` and `@über_blick` become `#work` and `#über_blick` in prose and headings. Links (including their labels), URLs, email addresses, and code are left alone. All-numeric tags stay in their original form because Obsidian does not accept them.
 - Inline markup:
   - `//italic//` → `*italic*`
   - `__underline__` → `<u>underline</u>`
@@ -110,6 +112,7 @@ This usually includes images and other files stored in subfolders underneath a p
 
 - This focuses on common built-in Zim markup. Plugin-specific syntax may remain unchanged.
 - Link resolution is best-effort. If you have multiple pages with the same name in different folders, Obsidian may resolve links differently than Zim.
+- For page-relative attachments, an existing literal filename takes priority over a percent-decoded match. Other local file links are treated as literal paths.
 - Underlines are rendered using HTML (`<u>...</u>`) because Markdown has no standard underline.
 
 ## Contributing
